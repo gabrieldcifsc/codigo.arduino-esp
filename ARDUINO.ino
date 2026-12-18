@@ -42,6 +42,32 @@ const int pinBotaoEmergencia   = 2;   // Botão de Emergência (NC/NO)
 const int pinBotaoSubir        = A1;  // Botão Manual Subir (barril pra cima)
 const int pinBotaoDescer       = A0;  // Botão Manual Descer (barril pra baixo)
 
+// Tempo que cada entrada precisa ficar estável para mudar a etapa (ruído/repique).
+const unsigned long FILTRO_BOTAO_MS = 30;
+const unsigned long FILTRO_EMERGENCIA_MS = 20;
+const unsigned long FILTRO_FIM_CURSO_MS = 50;
+const unsigned long FILTRO_TOMBAMENTO_MS = 100;
+
+// ler() só retorna true depois de ver a entrada ativa por filtroMs seguidos.
+// O tempo conta da primeira leitura ativa, então um pulso isolado nunca passa.
+struct FiltroEntrada {
+  bool contando;
+  unsigned long inicio;
+
+  bool ler(bool ativo, unsigned long filtroMs) {
+    if (!ativo) {
+      contando = false;
+      return false;
+    }
+    if (!contando) {
+      contando = true;
+      inicio = millis();
+      return false;
+    }
+    return millis() - inicio >= filtroMs;
+  }
+};
+
 // Célula de carga
 const int pinHX711DT           = A3;
 const int pinHX711SCK          = A2;
@@ -78,7 +104,6 @@ const unsigned long TEMPO_PESAGEM_MS = 5000;
 const unsigned long TEMPO_DOSAGEM_TESTE_MS = 3000;
 // A dosagem termina só pelo volume medido no sensor de vazão (sem limite de tempo).
 unsigned long inicioDosagem = 0; // usado apenas para registrar a duração no log
-const unsigned long INTERVALO_REAVISO_LIBERACAO_MS = 15000; // Reenvia PIN/STS ao ESP enquanto aguarda
 
 // ============================================================================
 // VARIÁVEIS DE DOSAGEM E CONTROLADOR PID
@@ -88,13 +113,11 @@ const unsigned long INTERVALO_REAVISO_LIBERACAO_MS = 15000; // Reenvia PIN/STS a
 bool dosagemLiberada = false;
 bool desarmeSolicitado = false; // ESP pediu DESARMA (demanda excluída/alterada na web)
 bool cicloAbortado = false;
-unsigned long ultimoAvisoLiberacao = 0;
 bool telemetriaFinalEnviada = false;
 bool sensorCimaAcionadoAposDosagem = false;
 bool paradaRemotaAtiva = false;
 bool referenciaDemandaAtiva = false;
 volatile int pulsovazao = 0;
-bool nivelAnteriorSensorVazaoAlto = false;
 float volumeAtual = 0.0;
 float setpointVolume = 0.0;
 unsigned long lastSampleTime = 0;
@@ -131,12 +154,19 @@ float upwm = 0.0;
 float u_anterior = 0.0;
 float e_anterior = 0.0;
 
-void registrarPulsoVazao() {
-  const bool nivelAtualAlto = digitalRead(pinSensorVazao) == HIGH;
-  if (nivelAtualAlto && !nivelAnteriorSensorVazaoAlto) {
-    pulsovazao++;
-  }
-  nivelAnteriorSensorVazaoAlto = nivelAtualAlto;
+// Amostra o sensor de vazão (D9 = PB1) a cada ~1 ms pelo overflow do Timer2, o mesmo
+// timer do PWM do D3. Não perde pulsos enquanto o loop escreve no LCD ou no Serial.
+// (O PCINT não pode ser usado: a SoftwareSerial já ocupa esses vetores.)
+ISR(TIMER2_OVF_vect) {
+  static uint8_t historico = 0;
+  historico = (historico << 1) | ((PINB & _BV(PB1)) ? 1 : 0);
+  if ((historico & 0x0F) == 0x03) pulsovazao++; // 2 leituras LOW seguidas de 2 HIGH
+}
+
+void zerarPulsosVazao() {
+  noInterrupts();
+  pulsovazao = 0;
+  interrupts();
 }
 
 // ---- Motor zerado logo no boot ----
@@ -254,7 +284,7 @@ void retornarParaStandby() {
   sensorCimaAcionadoAposDosagem = false;
   volumeAtual = 0.0;
   setpointVolume = 0.0;
-  pulsovazao = 0;
+  zerarPulsosVazao();
   u_anterior = 0.0;
   e_anterior = 0.0;
   referenciaDemandaAtiva = false;
@@ -273,8 +303,6 @@ void retornarParaStandby() {
   // Altera estado
   estadoAtual = ESTADO_STANDBY;
   
-  // Notifica o ESP8266 e Monitor Serial
-  enviarStatus("STS:STANDBY");
   Serial.println(F("SISTEMA: Retorno ao STANDBY executado"));
 }
 
@@ -282,8 +310,9 @@ void retornarParaStandby() {
 // no botão SUBIR enquanto o barril está pesado aguardando a liberação.
 void iniciarDosagem() {
   dosagemLiberada = true;
+  pesoFinalEnviado = false; // senão o cancelamento usaria o do ciclo anterior
   volumeAtual = 0.0;
-  pulsovazao = 0;
+  zerarPulsosVazao();
   u_anterior = 0.0;
   e_anterior = 0.0;
   lastSampleTime = millis();
@@ -342,7 +371,7 @@ void processarComandoESP(const char* comando) {
     dosagemLiberada = false;
     desarmeSolicitado = false;
     volumeAtual = 0.0;
-    pulsovazao = 0;
+    zerarPulsosVazao();
     u_anterior = 0.0;
     e_anterior = 0.0;
     telemetriaFinalEnviada = false;
@@ -351,7 +380,7 @@ void processarComandoESP(const char* comando) {
     serialESP.println(setpointVolume, 2);
     Serial.print(F("UART TX -> ACK:REF="));
     Serial.println(setpointVolume, 2);
-    Serial.println(F("DEMANDA: aceita; aguardando barril presente, botao SUBIR e emergencia liberada."));
+    Serial.println(F("DEMANDA: aceita; aguardando barril embaixo (D7) e botao SUBIR."));
   } else if (strcmp(comando, "LIB") == 0) {
     // "Iniciar" clicado na web: só abre a válvula com o barril tombado e pesado.
     if (estadoAtual == ESTADO_DOSAGEM && dosagemLiberada) {
@@ -410,7 +439,7 @@ void itemPendencia(bool ok, const __FlashStringHelper* texto) {
 
 void imprimirPendencias(bool emergencia, bool sensorBarril, bool botaoSubir,
                         bool botaoDescer, bool fcInferior, bool fcSuperior,
-                        bool sensorBaixo, bool sensorCima, bool superiorLiberado) {
+                        bool sensorBaixo) {
   Serial.print(F(">> PROXIMA ETAPA | "));
   Serial.print(nomeEstado(estadoAtual));
   Serial.print(F(" -> "));
@@ -432,12 +461,9 @@ void imprimirPendencias(bool emergencia, bool sensorBarril, bool botaoSubir,
       // itemPendencia(sensorBarril, F("barril presente (D4)")); // requisito desativado
       itemPendencia(!fcSuperior, F("FC superior (D8) livre"));
       itemPendencia(botaoSubir, F("apertar botao SUBIR (A1)"));
-      break;
-
-    case ESTADO_SOBE_BARRIL:
-      Serial.println(F("TOMBAMENTO"));
-      itemPendencia(!emergencia, F("emergencia (D2) liberada"));
-      itemPendencia(fcSuperior, F("FC superior (D8) acionado - barril no topo"));
+      if (!fcInferior) {
+        Serial.println(F("   (fora da base, SUBIR/DESCER movem o barril em manual)"));
+      }
       break;
 
     case ESTADO_TOMBAMENTO:
@@ -463,13 +489,6 @@ void imprimirPendencias(bool emergencia, bool sensorBarril, bool botaoSubir,
                     F("destombar: CIMA (D12) acionado"));
       itemPendencia(!fcInferior, F("FC inferior (D7) livre"));
       itemPendencia(botaoDescer, F("apertar botao DESCER (A0)"));
-      break;
-
-    case ESTADO_DESCE_BARRIL:
-      Serial.println(F("STANDBY (fim do ciclo)"));
-      itemPendencia(!emergencia, F("emergencia (D2) liberada"));
-      itemPendencia(superiorLiberado, F("FC superior (D8) soltar - barril saiu do topo"));
-      itemPendencia(fcInferior, F("FC inferior (D7) acionado - barril embaixo"));
       break;
 
     case ESTADO_EMERGENCIA:
@@ -562,9 +581,15 @@ void setup() {
   // Fecha qualquer lixo na linha TX (D11) gerado no reset,
   // para não grudar na primeira mensagem válida enviada ao ESP.
   serialESP.println();
+  // Se o Arduino reiniciou com uma demanda armada, o ESP precisa armar de novo.
+  enviarStatus("STS:DESARMADO");
 
   // Display LCD
   lcd.init();
+#if defined(WIRE_HAS_TIMEOUT)
+  // Ruído do motor no I2C não pode travar o programa até o watchdog resetar.
+  Wire.setWireTimeout(25000, true);
+#endif
   lcd.backlight();
   delay(100);
   lcd.clear();
@@ -590,7 +615,7 @@ void setup() {
   pinMode(pinBotaoDescer, INPUT_PULLUP);
   pinMode(pinSensorVazao, INPUT_PULLUP);
 
-  nivelAnteriorSensorVazaoAlto = digitalRead(pinSensorVazao) == HIGH;
+  TIMSK2 |= _BV(TOIE2); // começa a amostrar o sensor de vazão
 
   desligarTudo();
   Serial.println(F("ARDUINO: Pronto para receber comandos via UART ESP."));
@@ -602,18 +627,9 @@ void setup() {
 // ============================================================================
 void loop() {
   wdt_reset();
-  static bool avisoAguardandoSensorCima = false;
   static bool subirSoltoNaLiberacao = false;           // pulso SUBIR = iniciar dosagem
   static unsigned long inicioPulsoSubirLiberacao = 0;
   static bool avisoFimCursoSuperiorNaPartida = false;
-  // Descida automática: só encerra depois de ver o FC superior soltar e o FC inferior
-  // ficar acionado de forma estável (filtra pulsos falsos ao ligar o motor/relé).
-  static bool superiorLiberadoNaDescida = false;
-  static unsigned long inicioInferiorAtivoNaDescida = 0;
-  static unsigned long inicioDestombado = 0; // filtro do destombamento na FINALIZACAO
-
-  registrarPulsoVazao();
-
   // 1. LEITURA UART SEM BLOQUEAR A MÁQUINA DE ESTADOS
   while (serialESP.available()) {
     char caractere = (char)serialESP.read();
@@ -654,14 +670,33 @@ void loop() {
   }
 
   // 2. LEITURA DE SENSORES E BOTÕES
-  bool emergencia       = (digitalRead(pinBotaoEmergencia) == HIGH); // Trava física ativada
+  static FiltroEntrada filtroEmergencia, filtroEmergenciaSolta, filtroSubir, filtroDescer;
+  static FiltroEntrada filtroInferior, filtroSuperior, filtroTombado, filtroDestombado;
+
+  const bool emergenciaBruta = (digitalRead(pinBotaoEmergencia) == HIGH);
+  bool emergencia       = filtroEmergencia.ler(emergenciaBruta, FILTRO_EMERGENCIA_MS);
+  bool emergenciaSolta  = filtroEmergenciaSolta.ler(!emergenciaBruta, FILTRO_FIM_CURSO_MS);
   bool sensorBarril     = (digitalRead(pinSensorBarril) == LOW);
-  bool botaoSubir       = (digitalRead(pinBotaoSubir) == LOW);
-  bool botaoDescer      = (digitalRead(pinBotaoDescer) == LOW);
+  // Botões: o aperto só vale depois do filtro; soltar vale na hora.
+  bool botaoSubir       = filtroSubir.ler(digitalRead(pinBotaoSubir) == LOW, FILTRO_BOTAO_MS);
+  bool botaoDescer      = filtroDescer.ler(digitalRead(pinBotaoDescer) == LOW, FILTRO_BOTAO_MS);
+  // Fins de curso: a leitura direta PARA o motor na hora; só a leitura filtrada
+  // (…Estavel) troca de etapa. Assim um ruído não pula uma etapa do ciclo.
   bool fimCursoInferiorAtivo = (digitalRead(pinFimCursoInferior) == LOW);
   bool fimCursoSuperiorAtivo = (digitalRead(pinFimCursoSuperior) == LOW);
+  bool fimCursoInferiorEstavel = filtroInferior.ler(fimCursoInferiorAtivo, FILTRO_FIM_CURSO_MS);
+  bool fimCursoSuperiorEstavel = filtroSuperior.ler(fimCursoSuperiorAtivo, FILTRO_FIM_CURSO_MS);
   bool sensorBarrilBaixo= (digitalRead(pinSensorBarrilBaixo) == HIGH);
   bool sensorBarrilCima = (digitalRead(pinSensorBarrilCima) == HIGH);
+  bool barrilTombado    = filtroTombado.ler(sensorBarrilBaixo, FILTRO_TOMBAMENTO_MS);
+  bool barrilDestombado = filtroDestombado.ler(sensorBarrilCima, FILTRO_TOMBAMENTO_MS);
+
+  // Emergência ainda não confirmada: desliga tudo já, mas só cancela o ciclo se
+  // ela continuar. Um ruído no D2 não derruba mais a demanda.
+  if (emergenciaBruta && !emergencia) {
+    desligarTudo();
+    return;
+  }
 
   // Recuperação obrigatória: ao soltar o comando, os dois motores ficam
   // imediatamente desligados e o sistema volta ao modo seguro STANDBY.
@@ -689,18 +724,10 @@ void loop() {
       desligarTudo();
 
       if (!emergencia && botaoSubir) {
-        // Com demanda armada pelo ESP, SUBIR inicia o ciclo automático
-        // (sobe, tomba, pesa e aguarda o "Iniciar" na web). Sem demanda, é manual.
-        if (referenciaDemandaAtiva) {
-          if (!condicoesPartida) {
-            if (!avisoFimCursoSuperiorNaPartida) {
-              Serial.print(F("SUBIDA AUTOMATICA BLOQUEADA: requer fim de curso inferior | D7 inferior="));
-              Serial.print(fimCursoInferiorAtivo ? F("ACIONADO") : F("LIVRE"));
-              Serial.print(F(" | D4 barril="));
-              Serial.println(sensorBarril ? F("PRESENTE") : F("AUSENTE"));
-              avisoFimCursoSuperiorNaPartida = true;
-            }
-          } else if (fimCursoSuperiorAtivo) {
+        // Com demanda armada e barril embaixo, SUBIR inicia o ciclo automático (sobe,
+        // tomba, pesa e aguarda a liberação). Fora da base, SUBIR continua manual.
+        if (referenciaDemandaAtiva && condicoesPartida) {
+          if (fimCursoSuperiorAtivo) {
             if (!avisoFimCursoSuperiorNaPartida) {
               Serial.println(F("SUBIDA AUTOMATICA BLOQUEADA: fim de curso superior acionado antes da subida."));
               Serial.print(F("ENTRADAS: D7 inferior="));
@@ -719,7 +746,7 @@ void loop() {
             estadoAtual = ESTADO_SOBE_BARRIL;
           }
         } else if (!fimCursoSuperiorAtivo) {
-          // Movimento manual por botão físico (segurar), sem demanda armada.
+          // Movimento manual por botão físico (segurar).
           estadoAtual = ESTADO_MANUAL_SUBIDA;
         } else if (!avisoFimCursoSuperiorNaPartida) {
           Serial.println(F("SUBIDA MANUAL BLOQUEADA: fim de curso superior (D8) acionado."));
@@ -753,12 +780,10 @@ void loop() {
       break;
 
     case ESTADO_SOBE_BARRIL:
-      // O limite superior interrompe a subida e libera a etapa seguinte.
-      if (emergencia || fimCursoSuperiorAtivo) {
+      // Para na hora ao tocar o FC superior; avança quando ele está estável.
+      if (fimCursoSuperiorAtivo) {
         pararMotor();
-        if (fimCursoSuperiorAtivo && !emergencia) {
-          estadoAtual = ESTADO_TOMBAMENTO;
-        }
+        if (fimCursoSuperiorEstavel) estadoAtual = ESTADO_TOMBAMENTO;
       } else {
         acionarMotor(1);
       }
@@ -768,7 +793,7 @@ void loop() {
       pararMotor();
 
       // O tombamento e confirmado apenas pelo sensor BAIXO (D13) acionado.
-      if (sensorBarrilBaixo && !emergencia) {
+      if (barrilTombado) {
         pesagemAtiva = PESAGEM_INICIAL;
         pesoInicialEnviado = false;
         pesoLeituraAtual = 0.0;
@@ -800,8 +825,10 @@ void loop() {
         Serial.print(segundos);
         if (pesoLeituraDisponivel) {
           char linhaTempoPeso[17];
-          snprintf(linhaTempoPeso, sizeof(linhaTempoPeso), "%02lu:%02lu | %05.2fkg",
-                   segundos / 60, segundos % 60, pesoLeituraAtual);
+          char pesoTexto[10];
+          dtostrf(pesoLeituraAtual, 5, 2, pesoTexto);
+          snprintf(linhaTempoPeso, sizeof(linhaTempoPeso), "%02lu:%02lu | %skg",
+                   segundos / 60, segundos % 60, pesoTexto);
           imprimirLinhaLCD(1, linhaTempoPeso);
           Serial.print(F(" s | peso="));
           Serial.print(pesoLeituraAtual, 2);
@@ -838,7 +865,6 @@ void loop() {
           Serial.println(F(" kg"));
           // Válvula continua fechada: a dosagem só começa com o REF enviado
           // pelo ESP depois do "Iniciar" na web.
-          ultimoAvisoLiberacao = millis();
           estadoAtual = ESTADO_AGUARDA_LIBERACAO;
         } else if (pesagemAtiva == PESAGEM_FINAL && !pesoFinalEnviado) {
           pesoFinal = pesoLido;
@@ -855,7 +881,6 @@ void loop() {
           Serial.print(pesoFinal, 3);
           Serial.println(F(" kg"));
           sensorCimaAcionadoAposDosagem = false;
-          avisoAguardandoSensorCima = false;
           estadoAtual = ESTADO_FINALIZACAO;
         }
       }
@@ -865,14 +890,6 @@ void loop() {
     case ESTADO_AGUARDA_LIBERACAO:
       // Barril tombado e pesado; motores parados e válvula fechada.
       desligarTudo();
-
-      // Reaviso periódico: se o ESP reiniciar, ele volta a saber que há barril aguardando.
-      if (millis() - ultimoAvisoLiberacao >= INTERVALO_REAVISO_LIBERACAO_MS) {
-        ultimoAvisoLiberacao = millis();
-        serialESP.print(F("PIN:"));
-        serialESP.println(pesoInicial, 2);
-        enviarStatus("STS:AGUARDANDO");
-      }
 
       // DESCER (no equipamento) ou DESARMA (demanda excluída na web) desiste do ciclo
       // sem dosar: segue o mesmo caminho de retorno da finalização.
@@ -886,7 +903,6 @@ void loop() {
         setpointVolume = 0.0;
         cicloAbortado = true;
         sensorCimaAcionadoAposDosagem = false;
-        avisoAguardandoSensorCima = false;
         estadoAtual = ESTADO_FINALIZACAO;
         break;
       }
@@ -1017,53 +1033,23 @@ void loop() {
         telemetriaFinalEnviada = true;
       }
 
-      // Destombamento: basta o sensor CIMA (D12) acionado,
-      // estável por 100 ms (filtra pulsos falsos na entrada D12).
-      if (!sensorCimaAcionadoAposDosagem) {
-        if (sensorBarrilCima) {
-          if (inicioDestombado == 0) {
-            inicioDestombado = millis();
-          } else if (millis() - inicioDestombado >= 100) {
-            sensorCimaAcionadoAposDosagem = true;
-            avisoAguardandoSensorCima = false;
-            Serial.println(F("DESTOMBADO: sensor CIMA (D12) ativo; descida liberada apos botao DESCER."));
-          }
-        } else {
-          inicioDestombado = 0;
-        }
+      // Destombamento: basta o sensor CIMA (D12) acionado e estável.
+      if (!sensorCimaAcionadoAposDosagem && barrilDestombado) {
+        sensorCimaAcionadoAposDosagem = true;
+        Serial.println(F("DESTOMBADO: sensor CIMA (D12) ativo; descida liberada apos botao DESCER."));
       }
 
       if (sensorCimaAcionadoAposDosagem && botaoDescer && !emergencia &&
           !fimCursoInferiorAtivo) {
-        avisoAguardandoSensorCima = false;
-        superiorLiberadoNaDescida = false;
-        inicioInferiorAtivoNaDescida = 0;
         estadoAtual = ESTADO_DESCE_BARRIL;
       }
       break;
 
-    case ESTADO_DESCE_BARRIL: {
-      // 1) FC superior precisa desacionar (barril saiu do topo).
-      if (!superiorLiberadoNaDescida && !fimCursoSuperiorAtivo) {
-        superiorLiberadoNaDescida = true;
-        Serial.println(F("DESCIDA: fim de curso superior desacionado."));
-      }
-
-      // 2) Depois disso, FC inferior acionado e estável por 100 ms encerra o ciclo.
-      bool inferiorConfirmado = false;
-      if (superiorLiberadoNaDescida && fimCursoInferiorAtivo) {
-        if (inicioInferiorAtivoNaDescida == 0) {
-          inicioInferiorAtivoNaDescida = millis();
-        } else if (millis() - inicioInferiorAtivoNaDescida >= 100) {
-          inferiorConfirmado = true;
-        }
-      } else {
-        inicioInferiorAtivoNaDescida = 0;
-      }
-
-      if (emergencia || inferiorConfirmado) {
+    case ESTADO_DESCE_BARRIL:
+      // Para na hora ao tocar o FC inferior; encerra o ciclo quando ele está estável.
+      if (fimCursoInferiorAtivo) {
         pararMotor();
-        if (inferiorConfirmado && !emergencia) {
+        if (fimCursoInferiorEstavel) {
           Serial.println(F("DESCIDA: fim de curso inferior acionado; ciclo encerrado."));
           referenciaDemandaAtiva = false;
           dosagemLiberada = false;
@@ -1071,25 +1057,36 @@ void loop() {
           cicloAbortado = false;
           setpointVolume = 0.0;
           sensorCimaAcionadoAposDosagem = false;
-          avisoAguardandoSensorCima = false;
           estadoAtual = ESTADO_STANDBY;
         }
       } else {
         acionarMotor(-1);
       }
       break;
-    }
 
     case ESTADO_EMERGENCIA:
       desligarTudo();
-      if (!emergencia && !paradaRemotaAtiva) {
+      if (emergenciaSolta && !paradaRemotaAtiva) {
         retornarParaStandby();
       }
       break;
   }
 
   // 4. ATUALIZAÇÃO DA INTERFACE VISUAL (LCD & MONITOR SERIAL)
-  if (estadoAtual != estadoAnterior) {
+  // Com o ESP, o ciclo automático só fala nos pontos que gravam a demanda na web, sempre
+  // com motor parado e válvula fechada: PIN (pesou), PIN + STS:DOSANDO (vai abrir a
+  // válvula), VOL + PFI (pesou no fim) e STS:STANDBY (chegou embaixo).
+  // Movimento manual: só uma linha curta no Serial. LCD e ESP ficam de fora porque
+  // bloqueiam o loop e atrasam a leitura dos botões e fins de curso em pulsos rápidos.
+  const bool manualAgora = estadoAtual == ESTADO_MANUAL_SUBIDA || estadoAtual == ESTADO_MANUAL_DESCIDA;
+  const bool manualAntes = estadoAnterior == ESTADO_MANUAL_SUBIDA || estadoAnterior == ESTADO_MANUAL_DESCIDA;
+  if (estadoAtual != estadoAnterior &&
+      (manualAgora || (manualAntes && estadoAtual == ESTADO_STANDBY))) {
+    Serial.println(estadoAtual == ESTADO_MANUAL_SUBIDA    ? F("MANUAL: SUBINDO")
+                   : estadoAtual == ESTADO_MANUAL_DESCIDA ? F("MANUAL: DESCENDO")
+                                                          : F("MANUAL: PARADO"));
+    estadoAnterior = estadoAtual;
+  } else if (estadoAtual != estadoAnterior) {
     Serial.print(F("ESTADO: "));
     Serial.print(nomeEstado(estadoAnterior));
     Serial.print(F(" -> "));
@@ -1108,35 +1105,33 @@ void loop() {
         Serial.println(F("STATUS: SOBE BARRIL"));
         imprimirLinhaLCD(0, "SUBINDO");
         imprimirLinhaLCD(1, "MOTOR ON");
-        enviarStatus("STS:SUBINDO");
         break;
 
       case ESTADO_TOMBAMENTO:
         Serial.println(F("STATUS: TOMBAMENTO"));
         imprimirLinhaLCD(0, "TOMBANDO");
         imprimirLinhaLCD(1, "AGUARD POSICAO");
-        enviarStatus("STS:TOMBAMENTO");
         break;
 
       case ESTADO_PESANDO:
         Serial.println(F("STATUS: PESANDO"));
         imprimirLinhaLCD(0, "PESANDO");
         imprimirLinhaLCD(1, pesagemAtiva == PESAGEM_INICIAL ? "PESO INICIAL" : "PESO FINAL");
-        enviarStatus("STS:PESANDO");
         break;
 
       case ESTADO_DOSAGEM:
         Serial.println(F("STATUS: DOSAGEM ATIVA"));
         imprimirLinhaLCD(0, "DOSANDO");
+        // Repete o peso inicial: o ESP só assume a demanda se já tiver o PIN.
+        serialESP.print(F("PIN:"));
+        serialESP.println(pesoInicial, 2);
         enviarStatus("STS:DOSANDO");
         break;
 
       case ESTADO_FINALIZACAO:
-        inicioDestombado = 0; // cada finalização exige um destombamento novo
         Serial.println(cicloAbortado ? F("STATUS: CANCELADO") : F("STATUS: CONCLUIDO"));
         imprimirLinhaLCD(0, cicloAbortado ? "CANCELADO" : "CONCLUIDO");
         imprimirLinhaLCD(1, "DESCER OK");
-        enviarStatus("STS:FINALIZACAO");
         break;
 
       case ESTADO_AGUARDA_LIBERACAO: {
@@ -1149,7 +1144,6 @@ void loop() {
         dtostrf(pesoInicial, 0, 2, pesoTexto);
         snprintf(linhaPeso, sizeof(linhaPeso), "P:%skg DESC=X", pesoTexto);
         imprimirLinhaLCD(1, linhaPeso);
-        enviarStatus("STS:AGUARDANDO");
         break;
       }
 
@@ -1157,28 +1151,12 @@ void loop() {
         Serial.println(F("STATUS: DESCENDO BARRIL"));
         imprimirLinhaLCD(0, "DESCENDO");
         imprimirLinhaLCD(1, "MOTOR ON");
-        enviarStatus("STS:DESCENDO");
-        break;
-
-      case ESTADO_MANUAL_SUBIDA:
-        Serial.println(F("STATUS: MOVIMENTO MANUAL SUBIDA"));
-        imprimirLinhaLCD(0, "MANUAL");
-        imprimirLinhaLCD(1, "SUBIR");
-        enviarStatus("STS:SUBINDO");
-        break;
-
-      case ESTADO_MANUAL_DESCIDA:
-        Serial.println(F("STATUS: MOVIMENTO MANUAL DESCIDA"));
-        imprimirLinhaLCD(0, "MANUAL");
-        imprimirLinhaLCD(1, "DESCER");
-        enviarStatus("STS:DESCENDO");
         break;
 
       case ESTADO_EMERGENCIA:
         Serial.println(F("STATUS: EMERGENCIA!"));
         imprimirLinhaLCD(0, "EMERGENCIA!");
         imprimirLinhaLCD(1, "SOLTE BOTAO");
-        enviarStatus("STS:EMERGENCIA");
         break;
     }
     estadoAnterior = estadoAtual;
@@ -1186,12 +1164,14 @@ void loop() {
 
   // 5. DIAGNÓSTICO: O QUE FALTA PARA A PRÓXIMA ETAPA
   // Imprime quando alguma condição muda e relembra a cada 15 s.
-  // PESANDO, DOSAGEM e manual já mostram o próprio progresso.
+  // Nunca com o motor andando: o texto longo atrasaria a leitura dos fins de curso.
+  // PESANDO e DOSAGEM já mostram o próprio progresso.
   {
     static uint32_t ultimoCodigoPendencias = 0xFFFFFFFFUL;
     static unsigned long ultimaPendencia = 0;
 
     if (estadoAtual != ESTADO_PESANDO && estadoAtual != ESTADO_DOSAGEM &&
+        estadoAtual != ESTADO_SOBE_BARRIL && estadoAtual != ESTADO_DESCE_BARRIL &&
         estadoAtual != ESTADO_MANUAL_SUBIDA && estadoAtual != ESTADO_MANUAL_DESCIDA) {
       const bool standbySemDemanda = estadoAtual == ESTADO_STANDBY && !referenciaDemandaAtiva;
       uint32_t codigo = (uint32_t)estadoAtual << 16;
@@ -1201,7 +1181,6 @@ void loop() {
                   (fimCursoInferiorAtivo ? 16UL : 0) | (fimCursoSuperiorAtivo ? 32UL : 0) |
                   (sensorBarrilBaixo ? 64UL : 0) | (sensorBarrilCima ? 128UL : 0) |
                   (sensorCimaAcionadoAposDosagem ? 256UL : 0) |
-                  (superiorLiberadoNaDescida ? 512UL : 0) |
                   (paradaRemotaAtiva ? 1024UL : 0) | (referenciaDemandaAtiva ? 2048UL : 0);
       }
       const bool lembrete = !standbySemDemanda && millis() - ultimaPendencia >= 15000;
@@ -1210,9 +1189,9 @@ void loop() {
         ultimaPendencia = millis();
         imprimirPendencias(emergencia, sensorBarril, botaoSubir, botaoDescer,
                            fimCursoInferiorAtivo, fimCursoSuperiorAtivo,
-                           sensorBarrilBaixo, sensorBarrilCima, superiorLiberadoNaDescida);
+                           sensorBarrilBaixo);
       }
-    } else {
+    } else if (!manualAgora) {
       ultimoCodigoPendencias = 0xFFFFFFFFUL; // ao voltar, imprime de novo
     }
   }
